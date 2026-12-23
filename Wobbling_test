@@ -1,0 +1,306 @@
+"""FanX rig check: is this setup fit to measure?
+
+One command. Takes a burst of frames, then checks the picture, the lighting and
+the movement, and says whether the rig is ready. Every number comes with the
+range it has to be in.
+
+    ~/fanx_app/.venv/bin/python fanx_check.py --leds
+    ~/fanx_app/.venv/bin/python fanx_check.py --folder ~/fanx_app/captures/grab_20261222_152416
+
+The machine must be STOPPED. Close the Camera Control app first -- only one
+program can hold the camera.
+
+Needs the app's own Python (opencv and numpy); gpiod only if you ask for the tach.
+"""
+import argparse, csv, glob, os, re, shutil, subprocess, sys, threading, time
+import numpy as np
+try:
+    import cv2
+except ImportError:
+    sys.exit("cv2 missing -- run this with ~/fanx_app/.venv/bin/python")
+try:
+    import gpiod
+    from gpiod.line import Edge
+except ImportError:
+    gpiod = None
+
+W, H = 1280, 800
+STRIDE, FRAME_BYTES = 2560, 2560 * 800     # R16. The default mode returns
+MODE = f"{W}:{H}:10:U"                     # PiSP-compressed data that looks like noise.
+LED_GPIO = 19                              # active low: pin low = LEDs full on
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--folder", help="check an existing capture instead of taking one")
+ap.add_argument("--frames", type=int, default=120)
+ap.add_argument("--fps", type=float, default=37.4)
+ap.add_argument("--shutter", type=int, default=1000, help="exposure, microseconds")
+ap.add_argument("--gain", type=float, default=8.0)
+ap.add_argument("--gpio", type=int, default=-1, help="tach pin, or -1 for none")
+ap.add_argument("--leds", action="store_true", help="hold the LED board on (DC, no flicker)")
+ap.add_argument("--mm-per-px", type=float, default=0.0, help="scale, to report microns")
+ap.add_argument("--patch", type=int, default=192)
+ap.add_argument("--out", default=os.path.expanduser("~/fanx_app/captures"))
+a = ap.parse_args()
+
+fails, warns = [], []
+def rule(ok, name, detail=""):
+    print(f"  {'pass' if ok else 'FAIL'}  {name}" + (f"   {detail}" if detail else ""))
+    if not ok:
+        fails.append(name)
+def warn(text):
+    print(f"  note  {text}")
+    warns.append(text)
+
+
+# ---------------------------------------------------------------- capture
+def capture():
+    global STRIDE, FRAME_BYTES
+    secs = a.frames / a.fps
+    need = a.frames * FRAME_BYTES
+    free = shutil.disk_usage("/dev/shm").free
+    if need > free * 0.9:
+        sys.exit(f"/dev/shm needs {need/1e6:.0f} MB, has {free/1e6:.0f} MB -- fewer frames")
+    if a.leds:
+        subprocess.run(["pinctrl", "set", str(LED_GPIO), "op", "dl"])
+        print(f"LEDs held on (GPIO{LED_GPIO} low). Turn off:  pinctrl set {LED_GPIO} op dh")
+        time.sleep(0.3)
+    dest = os.path.join(a.out, time.strftime("grab_%Y%m%d_%H%M%S"))
+    os.makedirs(dest, exist_ok=True)
+    RAW, META = "/dev/shm/fanx.raw", "/dev/shm/fanx_meta.txt"
+    for f in (RAW, META):
+        if os.path.exists(f):
+            os.remove(f)
+
+    edges, stop = [], threading.Event()
+    def record(pin):
+        path = "/dev/gpiochip0"
+        for p in sorted(glob.glob("/dev/gpiochip*")):
+            try:
+                with gpiod.Chip(p) as c:
+                    lab = c.get_info().label.lower()
+            except Exception:
+                continue
+            if "rp1" in lab or "bcm2" in lab:
+                path = p
+                break
+        cfg = {pin: gpiod.LineSettings(edge_detection=Edge.BOTH)}
+        with gpiod.request_lines(path, consumer="fanx-check", config=cfg) as req:
+            while not stop.is_set():
+                if req.wait_edge_events(0.2):
+                    for ev in req.read_edge_events():
+                        up = ev.event_type == gpiod.EdgeEvent.Type.RISING_EDGE
+                        edges.append((ev.timestamp_ns, pin, 1 if up else 0))
+    th = None
+    if a.gpio >= 0:
+        if gpiod is None:
+            warn("gpiod missing, capturing without the tach")
+        else:
+            th = threading.Thread(target=record, args=(a.gpio,), daemon=True)
+            th.start()
+            time.sleep(0.4)
+
+    print(f"capturing {a.frames} frames at {a.fps:g} fps, shutter {a.shutter} us, gain {a.gain:g}x ...")
+    cmd = ["rpicam-raw", "-n", "-t", str(int(secs * 1000) + 600), "--framerate", f"{a.fps:g}",
+           "--shutter", str(a.shutter), "--gain", f"{a.gain:g}", "--denoise", "off",
+           "--mode", MODE, "-o", RAW, "--metadata", META, "--metadata-format", "txt"]
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    out = (p.stderr or "") + (p.stdout or "")
+    stop.set()
+    if th:
+        th.join(timeout=2)
+
+    m = re.search(r"Raw stream:\s*\d+x\d+\s+stride\s+(\d+)\s+format\s+(\S+)", out)
+    if m:
+        stride, fmt = int(m.group(1)), m.group(2)
+        if "COMP" in fmt.upper():
+            sys.exit(f"camera returned {fmt}, a COMPRESSED stream -- frames would be unusable")
+        if stride != STRIDE:
+            warn(f"stride {stride}, expected {STRIDE} -- using what the camera gave")
+            STRIDE, FRAME_BYTES = stride, stride * H
+    if not os.path.exists(RAW):
+        print(out[-2000:])
+        sys.exit("no raw file produced -- is the Camera Control app still connected?")
+
+    got = os.path.getsize(RAW) // FRAME_BYTES
+    txt = open(META).read() if os.path.exists(META) else ""
+    stamps = [int(x) for x in re.findall(r"SensorTimestamp[\"']?\s*[:=]\s*(\d+)", txt)]
+    n = min(got, len(stamps)) if stamps else got
+    if n == 0:
+        sys.exit("nothing captured")
+    with open(RAW, "rb") as f:
+        for i in range(n):
+            f.seek(i * FRAME_BYTES)
+            r = np.frombuffer(f.read(FRAME_BYTES), np.uint8).reshape(H, STRIDE)[:, :W*2].reshape(H, W, 2)
+            cv2.imwrite(os.path.join(dest, f"frame_{i:04d}.png"),
+                        r[:, :, 0].astype(np.uint16) | (r[:, :, 1].astype(np.uint16) << 8))
+    rows = [{"frame": i, "sensor_ts_us": f"{(stamps[i] if i < len(stamps) else 0)/1000:.3f}",
+             "ms_since_first": f"{(stamps[i]-stamps[0])/1e6:.4f}" if stamps else "",
+             "interval_ms": f"{(stamps[i]-stamps[i-1])/1e6:.4f}" if stamps and i else "",
+             "exposure_us": a.shutter, "strobe_start_ms": "", "strobe_end_ms": "",
+             "strobe_ms": "", "exposure_lit_pct": ""} for i in range(n)]
+    with open(os.path.join(dest, "timestamps.csv"), "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader(); w.writerows(rows)
+    edges.sort()
+    with open(os.path.join(dest, "tach.txt"), "w") as f:
+        f.writelines(f"{t} {p_} {v}\n" for t, p_, v in edges)
+    falls = [t for t, _, v in edges if v == 0]
+    if a.gpio >= 0:
+        if len(falls) > 2:
+            print(f"tach: {len(falls)} revolutions, {60/np.median(np.diff(falls)/1e9):.1f} rpm")
+        else:
+            warn(f"tach on GPIO{a.gpio}: {len(falls)} edges -- the sensor is not seeing the tape")
+    for f in (RAW, META):
+        if os.path.exists(f):
+            os.remove(f)
+    print(f"saved {n} frames to {dest}\n")
+    return dest
+
+
+folder = a.folder or capture()
+paths = sorted(glob.glob(os.path.join(folder, "frame_*.png")))
+if len(paths) < 20:
+    sys.exit(f"only {len(paths)} frames in {folder}")
+def load(path):
+    r = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    if r is not None and r.ndim == 3:
+        r = cv2.cvtColor(r, cv2.COLOR_BGR2GRAY)   # a colour copy, not a Pi frame
+    return r
+raws = [r for r in (load(p) for p in paths[:120]) if r is not None]
+if len(raws) < 20:
+    sys.exit(f"only {len(raws)} readable frames in {folder}")
+deep = raws[0].dtype == np.uint16 and max(int(r.max()) for r in raws) > 255
+TO10 = (1 / 64.0) if deep else 4.0        # whatever it is, onto the sensor's 0-1023
+frames = [r.astype(np.float32) for r in raws]
+img = frames[0]
+H, W = img.shape[:2]
+S, MARGIN = a.patch, 60
+um = a.mm_per_px * 1000
+print(f"{os.path.basename(folder)}   {len(frames)} frames, {W} x {H}\n")
+
+
+# ------------------------------------------------------------ 1. picture
+print("1. THE PICTURE")
+v = img * TO10
+mean, sat, dark = v.mean(), 100*(v >= 1000).sum()/v.size, 100*(v <= 12).sum()/v.size
+rule(200 <= mean <= 800, "exposure", f"average {mean:.0f}/1023   (want 300-700)")
+rule(sat < 2, "highlights", f"{sat:.1f} % blown out   (want under 2)")
+rule(dark < 2, "shadows", f"{dark:.1f} % crushed   (want under 2)")
+
+sm = cv2.GaussianBlur(img, (0, 0), 0.6)
+mag = np.hypot(cv2.Sobel(sm, cv2.CV_32F, 1, 0, ksize=3)/4, cv2.Sobel(sm, cv2.CV_32F, 0, 1, ksize=3)/4)
+lo, hi = np.percentile(img, 2), np.percentile(img, 98)
+edge_px = (hi - lo) / max(np.percentile(mag, 99.5), 1e-6)
+rule(edge_px <= 4.5, "focus", f"edges smear over {edge_px:.1f} px   (want under 2.5)")
+
+corr = float(np.corrcoef(img[:, :-1].ravel(), img[:, 1:].ravel())[0, 1])
+rule(corr > 0.5, "real image", f"neighbour corr {corr:+.3f}   (under 0.5 is not a photograph)")
+if corr < 0.5:
+    print("        -> the raw stream came back compressed. Capture with mode 1280:800:10:U.")
+elif corr < 0.9:
+    warn(f"neighbour corr {corr:+.3f} is low for a photograph -- very fine texture, or soft focus")
+
+
+# -------------------------------------------------------------- 2. light
+print("\n2. THE LIGHT")
+bright = np.array([f.mean() for f in frames])
+rms = 100 * bright.std() / bright.mean()
+swing = 100 * (bright.max() - bright.min()) / bright.mean()
+rule(rms < 0.5, "steady lighting", f"{rms:.2f} % rms, worst swing {swing:.1f} %   (want under 0.5)")
+if rms >= 0.5:
+    print("        -> the lamp pulses. Mains LED and fluorescent run at 120 Hz.")
+    print(f"        -> hold the LED board on:  pinctrl set {LED_GPIO} op dl , room lights off")
+
+
+# ----------------------------------------------------------- 3. movement
+print("\n3. THE MOVEMENT")
+small = cv2.resize(img, (W//8, H//8), interpolation=cv2.INTER_AREA)
+m8 = cv2.blur(small, (8, 8))
+var = cv2.blur(small*small, (8, 8)) - m8*m8
+k = (S//2 + MARGIN)//8
+var[:k, :] = var[-k:, :] = 0
+var[:, :k] = var[:, -k:] = 0
+spots, wmap = [], var.copy()
+for _ in range(8):
+    _, mx, _, (cx, cy) = cv2.minMaxLoc(wmap)
+    if mx <= 0:
+        break
+    spots.append((cx*8 - S//2, cy*8 - S//2))
+    cv2.circle(wmap, (cx, cy), max(10, S//8 + 4), 0, -1)
+
+win = cv2.createHanningWindow((S, S), cv2.CV_32F)
+X = np.full((len(spots), len(frames)-1), np.nan)
+Y = np.full_like(X, np.nan)
+for i, (x, y) in enumerate(spots):
+    ref = img[y:y+S, x:x+S]
+    for j, f in enumerate(frames[1:]):
+        (sx, sy), r = cv2.phaseCorrelate(ref.copy(), np.ascontiguousarray(f[y:y+S, x:x+S]), win)
+        if r > 0.2 and abs(sx) < 6 and abs(sy) < 6:
+            X[i, j], Y[i, j] = sx, sy
+
+good = [i for i in range(len(spots)) if np.isfinite(X[i]).sum() > len(frames)*0.6]
+if len(good) < 3:
+    rule(False, "tracking", "too few patches held -- check focus, exposure and texture")
+else:
+    X, Y, spots = X[good], Y[good], [spots[i] for i in good]
+    cx = np.array([x + S/2 - W/2 for x, _ in spots])
+    cy = np.array([y + S/2 - H/2 for _, y in spots])
+    n = X.shape[1]
+    shx, shy, tw = (np.full(n, np.nan) for _ in range(3))
+    rx, ry = np.full_like(X, np.nan), np.full_like(Y, np.nan)
+    for t in range(n):
+        ok = np.isfinite(X[:, t]) & np.isfinite(Y[:, t])
+        if ok.sum() < 3:
+            continue
+        px, py = cx[ok], cy[ok]
+        z, o = np.zeros_like(px), np.ones_like(px)
+        A = np.vstack([np.column_stack([o, z, -py, px]), np.column_stack([z, o, px, py])])
+        sol, *_ = np.linalg.lstsq(A, np.concatenate([X[ok, t], Y[ok, t]]), rcond=None)
+        shx[t], shy[t], tw[t] = sol[0], sol[1], sol[2]
+        fit = A @ sol
+        rx[ok, t] = X[ok, t] - fit[:ok.sum()]
+        ry[ok, t] = Y[ok, t] - fit[ok.sum():]
+
+    def spread(s):
+        f = np.isfinite(s)
+        if f.sum() < 8:
+            return np.nan
+        t = np.arange(len(s), dtype=float)
+        r = s - np.poly1d(np.polyfit(t[f], s[f], 1))(t)
+        r = r[np.isfinite(r)]
+        return float(np.median(np.abs(r - np.median(r))) * 1.4826)
+    def rms2(ax, ay):
+        return float(np.hypot(np.nanmedian([spread(r) for r in ax]),
+                              np.nanmedian([spread(r) for r in ay])) / np.sqrt(2))
+
+    raw, resid = rms2(X, Y), rms2(rx, ry)
+    shift = float(np.hypot(spread(shx), spread(shy)) / np.sqrt(2))
+    twist = (spread(tw) or 0) * np.hypot(W, H) / 2
+    show = (lambda p: f"{p:.4f} px" + (f" = {p*um:.1f} um" if um else ""))
+    print(f"  {len(spots)} patches, {S} px each")
+    print(f"        raw        {show(raw)}")
+    print(f"        shift      {show(shift)}   the camera sliding")
+    print(f"        twist      {show(twist)}   the camera rotating "
+          f"({np.degrees(spread(tw) or 0)*1000:.1f} millidegrees)")
+    print(f"        residual   {show(resid)}   the rig's real limit")
+    rule(raw < 0.08, "noise floor", f"{show(raw)}   (want under 0.08 px)")
+    mount = float(np.hypot(shift, twist))
+    if raw < 1e-6:
+        warn("every frame is identical -- nothing moved at all, so this is not a live capture")
+    elif mount > 2 * resid:
+        warn(f"the mount dominates ({mount/max(resid,1e-9):.0f}x the sensor noise) -- "
+             f"a static reference in frame would recover most of it")
+    elif resid > 2 * mount:
+        warn("the surface, not the mount, is the limit -- speckle targets would help")
+
+
+# ------------------------------------------------------------- the verdict
+print("\n" + "=" * 62)
+if not fails:
+    print("READY TO MEASURE." + ("  Notes above are worth acting on." if warns else ""))
+else:
+    print("NOT READY. Fix these first:")
+    for f in fails:
+        print(f"  - {f}")
+print("=" * 62)
+sys.exit(1 if fails else 0)
